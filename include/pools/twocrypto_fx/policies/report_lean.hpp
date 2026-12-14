@@ -1,14 +1,12 @@
-// report_lean: the frozen research policy in one file, written to be ported line by line to Vyper
-// (twocrypto-ng/contracts/main/YBOraclizedPolicy.vy). Floating-point research model; every equation below names its
+// report_lean models twocrypto-ng/contracts/policies/YBOraclizedPolicy.vy in floating point.
+// Report timestamps and prices are supplied by the harness. The comments describe the corresponding
 // uint256 form. Vyper conventions: PRECISION = 10**18 (prices, EMAs, caps, weights), FEE_PRECISION = 10**10 (fees),
 // timestamps in seconds (reports in microseconds on chain: observation_us / 10**6 here).
 //
 // Price scale (trend-gated dual EMA, "arch A"):
 //   obs     = the report while younger than report_lifetime_s (the admissible one delivered with this touch, else the
-//             stored one), else the pool's spot stored by the last update (Vyper: _observation); report_lifetime_s < 0
-//             (research only, no on-chain counterpart): the report delivered with this touch, else that spot;
-//             clamped to [scale / 2, 2 scale]; research only: a report times the driver_ratio stored with it and the
-//             context's driver_scale (both 1 on chain)
+//             stored one), else the pool's spot stored by the last update (Vyper: _observation);
+//             clamped to [scale / 2, 2 scale]. driver_ratio converts the stored fee price back to USD.
 //   fast    = EMA(obs, fast_half_life_s), slow = EMA(obs, slow_half_life_s)
 //   w       = min(1, |fast / slow - 1| / trend_gate)                      (0 when trend_gate = 0)
 //   target  = fast + w (obs - fast)
@@ -37,8 +35,6 @@ namespace arb::pools::twocrypto_fx {
 template <typename T> struct ChallengeFeePolicy {
     static_assert(std::is_floating_point_v<T>, "report_lean is a floating-point research model");
 
-    // Bounds are YBOraclizedPolicy._set_policy_config's, except two research extensions: step_cap admits up to 3% (the
-    // Vyper caps it at 60 bp; six 2026-10-18 top-100 slices use 80 bp) and report_lifetime_s admits -1 (see obs above).
     inline static constexpr PolicyDescriptor<9> DESCRIPTOR{"report_lean", {{
         {"base_fee", 0, "relative", 0.003L, 0.00001L, 0.1L, 0.00001L},
         {"capture", 1, "dimensionless", 0.80L, 0.0L, 1.0L, 0.005L},
@@ -47,16 +43,15 @@ template <typename T> struct ChallengeFeePolicy {
         {"fast_half_life_s", 4, "seconds", 3600.0L, 600.0L, 604800.0L, 1.0L},
         {"slow_half_life_s", 5, "seconds", 10800.0L, 600.0L, 604800.0L, 1.0L},
         {"trend_gate", 6, "relative", 0.008L, 0.0L, 0.1L, 0.0001L},
-        {"step_cap", 7, "relative", 0.0012L, 0.00001L, 0.03L, 0.00001L},
-        {"report_lifetime_s", 8, "seconds", 5400.0L, -1.0L, 14400.0L, 1.0L},
+        {"step_cap", 7, "relative", 0.0012L, 0.00001L, 0.006L, 0.00001L},
+        {"report_lifetime_s", 8, "seconds", 5400.0L, 0.0L, 14400.0L, 1.0L},
     }}};
     static constexpr std::size_t PARAM_COUNT = DESCRIPTOR.size();
     static constexpr const char *NAME = DESCRIPTOR.name.data();
     static constexpr bool USES_NATIVE_FEE = false, USES_SWAP_REPORTS = true, USES_CACHED_REPORTS = true;
 
-    // Vyper: REPORT_PAST_WINDOW_US = 12_000_000 (assert observation_us + window >= slot_us).
-    static constexpr double ADMISSION_S = 12.0;
-    // Vyper: REPORT_FUTURE_WINDOW_US = 6_000_000 (message_us <= slot_us + window; observation_us <= message_us).
+    // PythReportBank delivery bounds. The arbitrageur can offer a narrower menu.
+    static constexpr double ADMISSION_S = 60.0;
     static constexpr double FUTURE_WINDOW_S = 6.0;
     // Vyper: half-life EMAs as alpha = math._wad_exp(-dt * LN2_WAD // half_life), LN2_WAD = 693147180559945309.
     static constexpr long double LN2 = 0.693147180559945309L;
@@ -69,14 +64,14 @@ template <typename T> struct ChallengeFeePolicy {
     struct Report {
         T price{T(0)};
         double timestamp{0};  // observation time (seconds), never the submission time
-        T driver_ratio{T(1)};  // research (Vyper: none, 1): the driver observes price * driver_ratio
+        T driver_ratio{T(1)};  // fee price × driver_ratio gives the USD observation
     };
     struct State {
         // Committed pool state at the last update (Vyper: State.xp, State.D, State.price_scale), at price_scale.
         std::array<T, 2> xp{T(0), T(0)};
         T D{T(0)};
         T price_scale{T(0)};
-        // Last admitted report (Vyper: self.report); a delivered report must be strictly newer.
+        // Latest observation for this simulation's stream.
         Report report{};
         // EMA memory (Vyper: State.last_update_ts, State.last_prices, State.fast_ema, State.slow_ema): `last_prices`
         // is the pool's spot after the last update's operation, which a reportless touch integrates over
@@ -112,27 +107,22 @@ template <typename T> struct ChallengeFeePolicy {
     }
 
     // ---------------------------------------------------------------- reports
-    // A delivered report is admissible iff it is finite and positive, at most ADMISSION_S old and at most FUTURE_WINDOW_S
-    // ahead of the block (age = block - observation in [-6 s, 12 s]), within the harness' report_max_age_s, and strictly
-    // newer than the stored one. Vyper: the asserts of _verify_report; an inadmissible report reverts there, which the
-    // simulator models as a touch without a report.
+    // A valid delivery replaces a stream only when the observation is newer.
     static bool admissible(const Report &stored, const PolicyResearchContext<T> &x) {
         const double age = double(x.block_timestamp) - x.price_feed_timestamp;
         return x.price_feed > T(0) && std::isfinite(x.price_feed) && age >= -FUTURE_WINDOW_S && age <= ADMISSION_S &&
                age <= x.report_max_age_s && (!(stored.price > T(0)) || x.price_feed_timestamp > stored.timestamp);
     }
-    // This touch's admitted report price, 0 when none.
-    static T delivered(const State &s, const PolicyResearchContext<T> &x) { return admissible(s.report, x) ? x.price_feed : T(0); }
-    // The report price the price-scale driver observes on this touch, 0 when it observes last_prices. Vyper:
-    // _observed_report, the stored report (deliver_oracle_report stores it before the pool operation) while
-    // report_age < DriverConfig.report_lifetime, the age clamped at 0 for an observation after the block; lifetime 0 never
-    // observes a report. A negative lifetime (research only) observes the report delivered with this touch alone.
-    static T driver_report(const State &s, const PolicyConfig<T> &p, const PolicyResearchContext<T> &x) {
+    // Quotes and committed updates must see the same effective observation.
+    static Report effective_report(const State &s, const PolicyResearchContext<T> &x) {
+        if (!admissible(s.report, x)) return s.report;
+        return {x.price_feed, x.price_feed_timestamp, x.driver_ratio};
+    }
+
+    static T driver_report(const Report &r, const PolicyConfig<T> &p, const PolicyResearchContext<T> &x) {
         const double lifetime = double(p.params[8]);
-        if (lifetime < 0) return delivered(s, x) * x.driver_ratio * x.driver_scale;
-        const Report r = admissible(s.report, x) ? Report{x.price_feed, x.price_feed_timestamp, x.driver_ratio} : s.report;
         const double age = double(x.block_timestamp) - r.timestamp;
-        return r.price > T(0) && age >= -FUTURE_WINDOW_S && std::max(0.0, age) < lifetime ? r.price * r.driver_ratio * x.driver_scale : T(0);
+        return r.price > T(0) && age >= -FUTURE_WINDOW_S && std::max(0.0, age) < lifetime ? r.price * r.driver_ratio : T(0);
     }
 
     // ---------------------------------------------------------------- fee
@@ -142,7 +132,7 @@ template <typename T> struct ChallengeFeePolicy {
     // delta = F - fresh, which is (1 - w) fresh + w F; age 0 for observations at or after block.timestamp.
     static PolicyReportTerms<T> report_terms(const State &s, const PolicyConfig<T> &p, const PolicyPoolConfig<T> &,
                                              const PolicyResearchContext<T> &x, std::size_t) {
-        const Report r = admissible(s.report, x) ? Report{x.price_feed, x.price_feed_timestamp} : s.report;
+        const Report r = effective_report(s, x);
         const double age = double(x.block_timestamp) - r.timestamp, relax = double(p.params[3]);
         const bool usable = r.price > T(0) && age >= -FUTURE_WINDOW_S && age < relax;
         const T weight = usable ? T(std::sqrt(std::clamp(age / relax, 0.0, 1.0))) : T(1);
@@ -257,7 +247,7 @@ template <typename T> struct ChallengeFeePolicy {
     static T get_price_scale(const State &s, PolicyResearchContext<T> &x, const PolicyConfig<T> &p, const PolicyPoolConfig<T> &) {
         const T scale = s.price_scale;
         if (scale == T(0)) return T(0);
-        const T obs = observation(s, driver_report(s, p, x));
+        const T obs = observation(s, driver_report(effective_report(s, x), p, x));
         const auto [fast, slow] = emas(s, obs, x.block_timestamp, p);
         // Trend gate: the fast EMA in a range, the observation once the EMAs are trend_gate apart.
         T target = fast;
@@ -272,15 +262,12 @@ template <typename T> struct ChallengeFeePolicy {
 
     static void update_state(State &s, PolicyResearchContext<T> &x, const PolicyConfig<T> &p, const PolicyPoolConfig<T> &c,
                              const PolicyUpdate<T> &u) {
-        // An inadmissible report is a touch without one (on chain the swap reverts and the arb resubmits without it).
-        const T delivered_price = delivered(s, x);
-        const T report = driver_report(s, p, x);
+        s.report = effective_report(s, x);
         const uint64_t now = x.block_timestamp;
-        if (delivered_price > T(0)) s.report = {delivered_price, x.price_feed_timestamp, x.driver_ratio};
         if (s.price_scale == T(0)) {
             s.fast_ema = s.slow_ema = u.price_oracle;  // first touch: both EMAs start at the pool's oracle
         } else {
-            const auto e = emas(s, observation(s, report), now, p);  // the previous spot and scale
+            const auto e = emas(s, observation(s, driver_report(s.report, p, x)), now, p);  // the previous spot and scale
             s.fast_ema = e[0];
             s.slow_ema = e[1];
         }

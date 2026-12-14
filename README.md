@@ -105,11 +105,11 @@ with half-gap pursuit. Its 9 parameters are `base_fee`, `capture`,
 `trend_gate`, `step_cap` and `report_lifetime_s`; each step moves the scale by
 at most `min(gap / 2, step_cap * scale)` (`PURSUIT_GAIN = 0.5`). The EMAs
 observe the delivered-or-stored report while it is younger than
-`report_lifetime_s`, else the pool's `last_prices` (`0` never observes a report;
-`-1`, research only, observes a report on its delivering touch alone, the rule
-of the runs before 2026-10-19). The fee rules are stated at the top of the
-header. Concrete policy headers are build inputs, not part of the installed
-package; earlier research policies live in git history.
+`report_lifetime_s`, else the pool's `last_prices`. At lifetime zero the driver
+always uses the last spot. A delivery can be up to 60 seconds old or 6 seconds
+ahead. The policy step cap is at most 60 basis points. See the header for fee
+rules. The evaluator selects a concrete policy at build time. Earlier research
+policies live in Git history.
 
 The installed pool package does not select or hash a concrete policy. Policy
 macros and any evaluator identity fields remain private to parity executables.

@@ -29,6 +29,19 @@ int main() {
     fx::PolicyPoolConfig<double> c{};
     c.A = 50000, c.precision = 1, c.fee_precision = 1;
     P::validate_params(p, c);
+    const auto accepts = [&](double cap, double lifetime) {
+        auto cfg = p;
+        cfg.params[7] = cap;
+        cfg.params[8] = lifetime;
+        try {
+            P::validate_params(cfg, c);
+            return true;
+        } catch (const std::invalid_argument&) {
+            return false;
+        }
+    };
+    require(accepts(.006, 0) && accepts(.006, 14400), "inclusive step and lifetime bounds");
+    require(!accepts(.0061, 5400) && !accepts(.005, -1), "reject research-only settings");
 
     const uint64_t t0 = 1'760'000'000;
     P::State s{};
@@ -108,28 +121,32 @@ int main() {
     {   // Trend gate: with the EMAs trend_gate apart the target is the report itself; with the gate off, the fast EMA.
         P::State t = s;
         t.fast_ema = 2016, t.slow_ema = 2000;  // 80 bp apart: w = 1 at trend_gate 80 bp
-        t.price_scale = 2050;
+        t.price_scale = 2030;
         t.report = {2040, double(t0 - 30)};
         fx::PolicyResearchContext<double> x{};
-        x.block_timestamp = t0, x.price_feed = 2048, x.price_feed_timestamp = double(t0 + 1);  // dt 0: EMAs as stored
+        x.block_timestamp = t0, x.price_feed = 2028, x.price_feed_timestamp = double(t0 + 1);  // dt 0: EMAs as stored
         x.report_max_age_s = 1e300;
         fx::PolicyConfig<double> wide = p;
-        wide.params[7] = .01;
-        require(near(P::get_price_scale(t, x, wide, c), 2050 - 5 * 1.0, 1e-9), "w = 1: half of the 2.0 gap to the report 2048");
+        wide.params[7] = .006;
+        require(near(P::get_price_scale(t, x, wide, c), 2030 - 5 * 1.0, 1e-9), "w = 1: half of the 2.0 gap to the report 2028");
         wide.params[6] = 0;
-        require(near(P::get_price_scale(t, x, wide, c), 2050 - 5 * 17.0, 1e-9), "gate off: half of the 34.0 gap to the fast EMA");
+        require(near(P::get_price_scale(t, x, wide, c), 2030 - 5 * 7.0, 1e-9), "gate off: half of the 14.0 gap to the fast EMA");
     }
-    {   // Admission and ageing: 6 s ahead admitted, 7 s not, 13 s old not, not newer not; age relax/4 gives w = 1/2.
+    {   // Admission and ageing: 6 s ahead admitted, 7 s not, up to 60 s old, strictly newer; age relax/4 gives w = 1/2.
         fx::PolicyResearchContext<double> x{};
         x.block_timestamp = t0 + 100, x.report_max_age_s = 1e300, x.price_feed = 2010;
         x.price_feed_timestamp = double(t0 + 106);
         require(P::admissible(s.report, x), "6 s ahead is admissible");
         x.price_feed_timestamp = double(t0 + 107);
         require(!P::admissible(s.report, x), "7 s ahead is not");
-        x.price_feed_timestamp = double(t0 + 87);
-        require(!P::admissible(s.report, x), "13 s old is not");
+        x.price_feed_timestamp = double(t0 + 40);
+        require(P::admissible(s.report, x), "a 60 second old observation is admissible");
+        x.price_feed_timestamp -= 0.000001;
+        require(!P::admissible(s.report, x), "an observation older than 60 seconds is rejected");
+        x.block_timestamp = t0 + 1;
         x.price_feed_timestamp = double(t0);
         require(!P::admissible(s.report, x), "not newer than the stored report");
+        x.block_timestamp = t0 + 100;
         x.price_feed = 0;
         P::State a = s;
         a.report = {2000, double(t0 + 100) - p.params[3] / 4};
@@ -137,15 +154,12 @@ int main() {
         require(terms.usable && near(terms.weight, .5, 1e-12), "age relax/4: weight 1/2");
         a.report.timestamp = double(t0 + 100) - p.params[3];
         require(!P::report_terms(a, p, c, x, 0).usable, "age relax: unusable, every swap pays the fallback");
-        // An inadmissible report is a touch without one: the stored report and the EMA observation ignore it (lifetime
-        // -1: a touch without a delivered report observes the stored spot, 2000); the update stores its own spot.
+        // An inadmissible delivery leaves the previous report in force.
         P::State u = s;
-        fx::PolicyConfig<double> once = p;
-        once.params[8] = -1;
         x.price_feed = 2500, x.price_feed_timestamp = double(t0 - 5);
         const std::array<double, 2> xp{1e6, 1e6};
         const double ps = 2000, last = 2003, one = 1, D = 2e6;
-        P::update_state(u, x, once, c, {xp, ps, ps, last, one, one, D, x.block_timestamp});
+        P::update_state(u, x, p, c, {xp, ps, ps, last, one, one, D, x.block_timestamp});
         require(u.report.price == 2000 && u.fast_ema == 2000 && u.last_prices == last, "inadmissible report ignored");
     }
     {   // Context floor: a stored report at or behind the committed spot (2000 vs 2005) makes every coin-0-in swap pay F;
@@ -166,7 +180,7 @@ int main() {
         fx::PolicyResearchContext<double> x{};
         x.block_timestamp = t0, x.report_max_age_s = 1e300;  // dt 0: EMAs as stored
         fx::PolicyConfig<double> wide = p;
-        wide.params[7] = .01, wide.params[8] = 300;
+        wide.params[7] = .006, wide.params[8] = 300;
         require(near(P::get_price_scale(rless, x, wide, c), 2020 + 5 * 1.0, 1e-9), "reportless touch moves half of the 2.0 gap toward the stored spot 2022");
         rless.fast_ema = 2000.2, rless.last_prices = 5000;  // w = 1/80; the spot clamps to 2 x 2020
         const double gated = 2000.2 + (4040 - 2000.2) / 80;
@@ -192,8 +206,7 @@ int main() {
         require(pool.cached_price_scale > 2050 && pool.cached_price_scale < 2110, "the scale follows the trending report");
     }
     {   // Report lifetime L: a touch without its own report observes the stored report (2100) while its age < L, else
-        // the stored spot (2000); L = 0 never observes a report, not even one delivered with the touch; L < 0 observes
-        // the delivered one alone. The target call and the update integrate it; the update stores its own spot.
+        // the stored spot (2000). L = 0 always uses the stored spot.
         const auto observe = [&](double lifetime, uint64_t age, double delivered) {
             fx::PolicyConfig<double> q = p;
             q.params[6] = 0, q.params[8] = lifetime;
@@ -202,7 +215,7 @@ int main() {
             fx::PolicyResearchContext<double> x{};
             x.block_timestamp = t0 + age, x.report_max_age_s = 1e300;
             if (delivered > 0) x.price_feed = delivered, x.price_feed_timestamp = double(x.block_timestamp);
-            const double obs = P::observation(t, P::driver_report(t, q, x));
+            const double obs = P::observation(t, P::driver_report(P::effective_report(t, x), q, x));
             const double asked = P::get_price_scale(t, x, q, c);
             P::update_state(t, x, q, c, {t.xp, 2000, 2000, 1990, 1, 1, t.D, x.block_timestamp});
             require((t.fast_ema > 2000) == (obs > 2000) && (asked > 2000 + 1e-6) == (obs > 2000),
@@ -215,7 +228,6 @@ int main() {
             require(observe(L, uint64_t(L), 0) == 2000, "age L: last_prices");
         }
         require(observe(0, 0, 0) == 2000 && observe(0, 1, 2050) == 2000, "L = 0: never a report");
-        require(observe(-1, 1, 0) == 2000 && observe(-1, 1, 2050) == 2050, "L = -1: the delivered report alone");
         require(observe(5400, 1, 2050) == 2050, "a delivered report is the observation and the new stored one");
     }
     {   // Research driver ratio: the driver observes a report times the ratio it arrived with (2 x 1050 = 2100), also
@@ -224,12 +236,10 @@ int main() {
         fx::PolicyResearchContext<double> x{};
         x.block_timestamp = t0 + 12, x.report_max_age_s = 1e300, x.driver_ratio = 2;
         x.price_feed = 1050, x.price_feed_timestamp = double(t0 + 12);
-        require(P::driver_report(t, p, x) == 2100 && P::report_terms(t, p, c, x, 0).price == 1050, "delivered: driver x 2, fee x 1");
+        require(P::driver_report(P::effective_report(t, x), p, x) == 2100 && P::report_terms(t, p, c, x, 0).price == 1050, "delivered: driver x 2, fee x 1");
         P::update_state(t, x, p, c, {t.xp, 2000, 2000, 2000, 1, 1, t.D, x.block_timestamp});
         x.price_feed = 0, x.driver_ratio = 1, x.block_timestamp = t0 + 24;
-        require(P::driver_report(t, p, x) == 2100 && P::report_terms(t, p, c, x, 0).price == 1050, "stored: the ratio of its admission");
-        x.driver_scale = 0.5;  // the touch's factor applies to the stored report too; the fee terms keep the report
-        require(P::driver_report(t, p, x) == 1050 && P::report_terms(t, p, c, x, 0).price == 1050, "driver_scale of the touch");
+        require(P::driver_report(P::effective_report(t, x), p, x) == 2100 && P::report_terms(t, p, c, x, 0).price == 1050, "stored: the ratio of its admission");
     }
     {   // Through TwoCryptoPool: a report at the pool's price (2000, so the delivering swap steps nothing) arrives with a
         // swap, then one reportless touch. Dust either way after an idle hour observes the stored report while 3600 s < L,
